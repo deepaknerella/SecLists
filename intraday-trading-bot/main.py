@@ -7,6 +7,7 @@
     python main.py optimize --symbol AAPL --interval 5m --period 1mo
     python main.py think    --symbol AAPL --interval 5m --period 5d
     python main.py execute  --symbol AAPL --interval 5m --qty 10
+    python main.py watch    --symbol AAPL --interval 5m --poll-seconds 60
 
 Not financial advice. See README.md for the full disclaimer.
 """
@@ -26,6 +27,7 @@ from bot.optimizer import grid_search, load_best_params, save_best_params
 from bot.risk import position_size
 from bot.strategy import StrategyParams, generate_signals, latest_signal
 from bot.thinking_agent import analyze
+from bot.watcher import run_forever
 
 
 def _load_data(args) -> "pd.DataFrame":
@@ -210,6 +212,20 @@ def cmd_execute(args):
     )
 
 
+def cmd_watch(args):
+    if not args.symbol:
+        print("Error: --symbol is required for `watch` (it needs a live feed to poll).", file=sys.stderr)
+        sys.exit(1)
+    print(f"Watching {args.symbol} every {args.poll_seconds}s. Auto-pauses outside NSE market hours. Ctrl+C to stop.")
+    run_forever(
+        symbol=args.symbol,
+        interval=args.interval,
+        period=args.period,
+        poll_seconds=args.poll_seconds,
+        notify=args.notify,
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Intraday trading signal & backtest bot")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -219,13 +235,17 @@ def build_parser():
     opt = sub.add_parser("optimize", help="Sweep strategy parameters and keep the best-performing combo")
     think = sub.add_parser("think", help="Multi-factor thinking-agent verdict with full reasoning")
     execute = sub.add_parser("execute", help="Run the thinking agent and place an order (paper by default)")
+    watch = sub.add_parser("watch", help="Run the thinking agent forever, following market hours (headless, no web UI)")
 
-    for p, fn in ((sig, cmd_signal), (bt, cmd_backtest), (opt, cmd_optimize), (think, cmd_think), (execute, cmd_execute)):
+    for p, fn in ((sig, cmd_signal), (bt, cmd_backtest), (opt, cmd_optimize), (think, cmd_think), (execute, cmd_execute), (watch, cmd_watch)):
         p.add_argument("--symbol", help="Ticker symbol, e.g. AAPL or RELIANCE.NS (ignored if --csv given)")
         p.add_argument("--interval", default="5m", help="Bar interval: 1m,5m,15m,30m,60m (default 5m)")
         p.add_argument("--period", default="5d", help="History window, e.g. 5d, 1mo (default 5d)")
         p.add_argument("--csv", help="Load bars from a local CSV instead of downloading")
         p.set_defaults(func=fn)
+
+    watch.add_argument("--poll-seconds", type=int, default=60, dest="poll_seconds", help="Seconds between checks (default 60)")
+    watch.add_argument("--no-notify", action="store_false", dest="notify", help="Disable Telegram alerts even if configured")
 
     for p in (bt, opt, execute):
         p.add_argument("--equity", type=float, default=10_000.0, help="Starting/fallback account equity")

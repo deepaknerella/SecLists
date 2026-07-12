@@ -1,0 +1,61 @@
+name: Intraday signal snapshot
+
+# Scheduled triggers only fire for workflows that live on the repository's
+# default branch. Until this file is merged there, `workflow_dispatch`
+# (the "Run workflow" button in the Actions tab) is the only way to fire it.
+
+on:
+  schedule:
+    # Every 15 min, 03:00-10:59 UTC (covers NSE's 09:15-15:30 IST session
+    # with margin), Mon-Fri. compute_tick() itself no-ops outside actual
+    # market hours, so the edge runs are cheap no-ops, not bad data.
+    - cron: "*/15 3-10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "Ticker symbol (Yahoo Finance format, e.g. RELIANCE.NS)"
+        required: false
+        default: "RELIANCE.NS"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: intraday-signal-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: intraday-trading-bot/requirements.txt
+
+      - name: Install dependencies
+        working-directory: intraday-trading-bot
+        run: pip install -r requirements.txt
+
+      - name: Generate signal snapshot
+        working-directory: intraday-trading-bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python scripts/generate_status_snapshot.py \
+            --symbol "${{ github.event.inputs.symbol || 'RELIANCE.NS' }}" \
+            --interval 5m --period 5d --notify
+
+      - name: Commit and push snapshot
+        working-directory: intraday-trading-bot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/data/status.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Update intraday signal snapshot [skip ci]"
+          git push origin HEAD:${{ github.ref_name }}

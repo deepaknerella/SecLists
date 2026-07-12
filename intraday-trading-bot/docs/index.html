@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intraday Signal Dashboard</title>
+<link rel="stylesheet" href="static/dashboard.css">
+<script src="static/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<header>
+  <h1>Intraday Signal Dashboard — <span id="symbol">--</span></h1>
+  <span id="market-badge" class="badge closed">checking...</span>
+</header>
+<main>
+  <div id="chart"></div>
+  <div class="panel">
+    <div class="meta" id="asof">as of --</div>
+    <div class="verdict" id="verdict">--</div>
+    <div class="meta" id="confidence">confidence -- · score --</div>
+    <table id="plan"><tbody></tbody></table>
+    <div class="note" id="note" style="display:none"></div>
+    <h3 style="margin-top:16px">Reasoning</h3>
+    <ul class="reasoning" id="reasoning"></ul>
+  </div>
+</main>
+<main class="full">
+  <div class="panel">
+    <h3>Signal history</h3>
+    <table id="history">
+      <thead><tr><th>Time</th><th>Action</th><th>Price</th><th>Confidence</th><th>Score</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div id="errors"></div>
+  </div>
+</main>
+<footer>
+  Updated periodically by a scheduled GitHub Action during NSE market hours (~every few minutes, not real-time). Technical read, not financial advice. Does not guarantee profit. Verify before risking capital.
+</footer>
+<script>const STATUS_URL = "data/status.json";</script>
+<script src="static/dashboard.js"></script>
+</body>
+</html>

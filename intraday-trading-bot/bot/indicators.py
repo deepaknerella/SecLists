@@ -61,3 +61,18 @@ def vwap(df: pd.DataFrame) -> pd.Series:
     cum_pv = pv.groupby(day).cumsum()
     cum_vol = df["Volume"].groupby(day).cumsum().replace(0, np.nan)
     return cum_pv / cum_vol
+
+
+def stochastic(df: pd.DataFrame, k_length: int = 14, d_length: int = 3, smooth_k: int = 3):
+    low_min = df["Low"].rolling(k_length).min()
+    high_max = df["High"].rolling(k_length).max()
+    raw_k = 100 * (df["Close"] - low_min) / (high_max - low_min).replace(0, np.nan)
+    k = raw_k.rolling(smooth_k).mean()
+    d = k.rolling(d_length).mean()
+    return k.fillna(50), d.fillna(50)
+
+
+def obv(df: pd.DataFrame) -> pd.Series:
+    """On-balance volume: cumulative volume signed by the direction of price change."""
+    direction = np.sign(df["Close"].diff()).fillna(0)
+    return (direction * df["Volume"]).cumsum()

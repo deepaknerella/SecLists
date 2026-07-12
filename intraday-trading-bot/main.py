@@ -4,6 +4,9 @@
     python main.py signal   --symbol AAPL --interval 5m --period 5d
     python main.py backtest --symbol AAPL --interval 5m --period 5d
     python main.py backtest --csv data/AAPL_5m.csv
+    python main.py optimize --symbol AAPL --interval 5m --period 1mo
+    python main.py think    --symbol AAPL --interval 5m --period 5d
+    python main.py execute  --symbol AAPL --interval 5m --qty 10
 
 Not financial advice. See README.md for the full disclaimer.
 """
@@ -11,11 +14,18 @@ Not financial advice. See README.md for the full disclaimer.
 import argparse
 import sys
 
+from dotenv import load_dotenv
 from tabulate import tabulate
 
+load_dotenv()
+
 from bot.backtest import run_backtest
+from bot.broker.factory import get_broker
 from bot.data import fetch_intraday, load_csv
+from bot.optimizer import grid_search, load_best_params, save_best_params
+from bot.risk import position_size
 from bot.strategy import StrategyParams, generate_signals, latest_signal
+from bot.thinking_agent import analyze
 
 
 def _load_data(args) -> "pd.DataFrame":
@@ -96,25 +106,142 @@ def cmd_backtest(args):
         print(f"\nSaved equity curve to {args.plot}")
 
 
+def cmd_optimize(args):
+    df = _load_data(args)
+    leaderboard, tested = grid_search(
+        df, top_n=5, starting_equity=args.equity, risk_per_trade_pct=args.risk_pct
+    )
+    print(f"\nTested {tested} strategy-parameter combinations on {len(df)} bars of {args.symbol or args.csv}.\n")
+
+    if not leaderboard:
+        print("No combination produced enough trades to evaluate. Try a longer --period.")
+        return
+
+    rows = [
+        [
+            score, p.ema_fast, p.ema_slow, p.rsi_length, p.atr_stop_mult, p.atr_target_mult,
+            s["total_trades"], s["win_rate_pct"], s["total_return_pct"], s["sharpe_ratio_annualized"],
+        ]
+        for score, p, s in leaderboard
+    ]
+    print(tabulate(
+        rows,
+        headers=["Score", "EMA_f", "EMA_s", "RSI_len", "ATR_stop", "ATR_target",
+                 "Trades", "WinRate%", "Return%", "Sharpe"],
+    ))
+
+    if args.symbol:
+        best_params = leaderboard[0][1]
+        path = save_best_params(args.symbol, best_params)
+        print(f"\nSaved best-performing params for {args.symbol} to {path}.")
+        print("`think` and `execute` will automatically use these tuned params for this symbol from now on.")
+    else:
+        print("\n(Pass --symbol instead of --csv to save these tuned params for reuse by `think`/`execute`.)")
+
+
+def cmd_think(args):
+    df = _load_data(args)
+    params = load_best_params(args.symbol) or StrategyParams()
+    plan = analyze(df, params, risk_reward=args.risk_reward)
+
+    print(f"\n{'=' * 64}")
+    print(f"THINKING AGENT -- {args.symbol or args.csv}")
+    print(f"{'=' * 64}")
+    print(f"As of: {df.index[-1]}   Price: {plan.entry}")
+
+    print("\nReasoning:")
+    for line in plan.reasoning:
+        print(f"  - {line}")
+
+    print(f"\n>>> VERDICT: {plan.action}  (confidence: {plan.confidence}, score {plan.score:+.1f}/100) <<<")
+    if plan.action != "HOLD":
+        print(tabulate(
+            [
+                ["Entry", plan.entry],
+                ["Stop-loss", plan.stop_loss],
+                ["Take-profit", plan.take_profit],
+                ["Risk:Reward", f"1:{plan.risk_reward}"],
+            ],
+            headers=["Trade plan", "Value"],
+        ))
+    print(
+        "\nThis is a weighted technical read, not a guarantee. Position-size by risk, "
+        "respect the stop-loss, and never risk money you can't afford to lose."
+    )
+
+
+def cmd_execute(args):
+    df = _load_data(args)
+    params = load_best_params(args.symbol) or StrategyParams()
+    plan = analyze(df, params, risk_reward=args.risk_reward)
+
+    print(f"Thinking-agent verdict for {args.symbol}: {plan.action} "
+          f"(confidence {plan.confidence}, score {plan.score:+.1f}/100)")
+
+    if plan.action == "HOLD" or plan.confidence == "Low":
+        print("No trade clears the confidence bar -- no order placed.")
+        return
+
+    broker = get_broker(args.broker)
+
+    if broker.name != "paper" and not args.confirm_live:
+        print(
+            f"\nRefusing to place a REAL order on broker '{broker.name}' without --confirm-live. "
+            "Review the trade plan above, then re-run with --confirm-live if you want to proceed."
+        )
+        return
+
+    funds = broker.get_funds()
+    equity = funds.get("cash") or args.equity
+    qty = args.qty or position_size(equity, plan.entry, plan.stop_loss, args.risk_pct)
+    if qty <= 0:
+        print("Computed position size is 0 for the given risk settings -- no order placed.")
+        return
+
+    result = broker.place_order(args.symbol, plan.action, qty)
+    print(
+        f"\nOrder placed via {broker.name}: {result.status} (id={result.order_id}) -- "
+        f"{plan.action} {qty} {args.symbol} @ ~{plan.entry}"
+    )
+    print(
+        f"Suggested stop-loss {plan.stop_loss} / take-profit {plan.take_profit}. "
+        "This bot does not place bracket/GTT exit orders automatically -- monitor the "
+        "position and exit manually (or extend bot/broker to add SL/TP orders)."
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Intraday trading signal & backtest bot")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sig = sub.add_parser("signal")
-    bt = sub.add_parser("backtest")
+    sig = sub.add_parser("signal", help="Print the current EMA/RSI/VWAP signal")
+    bt = sub.add_parser("backtest", help="Backtest the base strategy over history")
+    opt = sub.add_parser("optimize", help="Sweep strategy parameters and keep the best-performing combo")
+    think = sub.add_parser("think", help="Multi-factor thinking-agent verdict with full reasoning")
+    execute = sub.add_parser("execute", help="Run the thinking agent and place an order (paper by default)")
 
-    for p, fn in ((sig, cmd_signal), (bt, cmd_backtest)):
-        p.add_argument("--symbol", help="Ticker symbol, e.g. AAPL (ignored if --csv given)")
+    for p, fn in ((sig, cmd_signal), (bt, cmd_backtest), (opt, cmd_optimize), (think, cmd_think), (execute, cmd_execute)):
+        p.add_argument("--symbol", help="Ticker symbol, e.g. AAPL or RELIANCE.NS (ignored if --csv given)")
         p.add_argument("--interval", default="5m", help="Bar interval: 1m,5m,15m,30m,60m (default 5m)")
         p.add_argument("--period", default="5d", help="History window, e.g. 5d, 1mo (default 5d)")
         p.add_argument("--csv", help="Load bars from a local CSV instead of downloading")
         p.set_defaults(func=fn)
 
-    bt.add_argument("--equity", type=float, default=10_000.0, help="Starting account equity")
-    bt.add_argument("--risk-pct", type=float, default=1.0, dest="risk_pct", help="Percent equity risked per trade")
+    for p in (bt, opt, execute):
+        p.add_argument("--equity", type=float, default=10_000.0, help="Starting/fallback account equity")
+        p.add_argument("--risk-pct", type=float, default=1.0, dest="risk_pct", help="Percent equity risked per trade")
+
     bt.add_argument("--commission", type=float, default=0.0, help="Flat commission per trade (round trip)")
     bt.add_argument("--trades", action="store_true", help="Print full trade log")
     bt.add_argument("--plot", metavar="FILE.png", help="Save an equity curve chart to this file")
+
+    for p in (think, execute):
+        p.add_argument("--risk-reward", type=float, default=2.0, dest="risk_reward", help="Target risk:reward ratio (default 2.0 = 1:2)")
+
+    execute.add_argument("--broker", default=None, help="paper (default) | zerodha | upstox")
+    execute.add_argument("--qty", type=int, default=None, help="Order quantity (default: auto-sized by --risk-pct)")
+    execute.add_argument("--confirm-live", action="store_true", dest="confirm_live",
+                          help="Required to actually place an order on a real (non-paper) broker")
 
     return parser
 

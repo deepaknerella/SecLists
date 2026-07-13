@@ -8,11 +8,13 @@
     python main.py think    --symbol AAPL --interval 5m --period 5d
     python main.py execute  --symbol AAPL --interval 5m --qty 10
     python main.py watch    --symbol AAPL --interval 5m --poll-seconds 60
+    python main.py scan     --symbols RELIANCE.NS,TCS.NS,INFY.NS --interval 5m --period 5d
 
 Not financial advice. See README.md for the full disclaimer.
 """
 
 import argparse
+import os
 import sys
 
 from dotenv import load_dotenv
@@ -25,6 +27,7 @@ from bot.broker.factory import get_broker
 from bot.data import fetch_intraday, load_csv
 from bot.optimizer import grid_search, load_best_params, save_best_params
 from bot.risk import position_size
+from bot.screener import DEFAULT_WATCHLIST, screen
 from bot.strategy import StrategyParams, generate_signals, latest_signal
 from bot.thinking_agent import analyze
 from bot.watcher import run_forever
@@ -226,6 +229,57 @@ def cmd_watch(args):
     )
 
 
+def cmd_scan(args):
+    if args.csv_dir:
+        symbols = args.symbols.split(",") if args.symbols else [
+            os.path.splitext(f)[0] for f in sorted(os.listdir(args.csv_dir)) if f.endswith(".csv")
+        ]
+
+        def loader(symbol):
+            return load_csv(os.path.join(args.csv_dir, f"{symbol}.csv"))
+    else:
+        symbols = args.symbols.split(",") if args.symbols else DEFAULT_WATCHLIST
+
+        def loader(symbol):
+            return fetch_intraday(symbol, interval=args.interval, period=args.period)
+
+    symbols = [s.strip() for s in symbols if s.strip()]
+    print(f"Scanning {len(symbols)} symbols: {', '.join(symbols)}\n")
+
+    results = screen(symbols, loader, risk_reward=args.risk_reward)
+
+    rows = []
+    for r in results:
+        if r.plan is None:
+            rows.append([r.symbol, "SKIPPED", "--", "--", f"{r.avg_volume:,.0f}", f"{r.volatility_pct:.2f}%", r.skipped_reason])
+        else:
+            rows.append([
+                r.symbol, r.plan.action, r.plan.confidence, f"{r.plan.score:+.1f}",
+                f"{r.avg_volume:,.0f}", f"{r.volatility_pct:.2f}%", "",
+            ])
+    print(tabulate(rows, headers=["Symbol", "Signal", "Confidence", "Score", "Avg Volume", "Volatility", "Note"]))
+
+    top = next((r for r in results if r.plan is not None and r.plan.action == "BUY"), None)
+    print()
+    if top:
+        p = top.plan
+        print(f">>> Top pick: BUY {top.symbol} <<<  (confidence {p.confidence}, score {p.score:+.1f}/100)")
+        print(tabulate(
+            [["Entry", p.entry], ["Stop-loss", p.stop_loss], ["Take-profit", p.take_profit], ["Risk:Reward", f"1:{p.risk_reward}"]],
+            headers=["Trade plan", "Value"],
+        ))
+        print("\nWhy this one and not the others:")
+        for line in p.reasoning:
+            print(f"  - {line}")
+    else:
+        print("No symbol in this watchlist clears the confidence bar right now -- best action is to wait, not force a trade.")
+
+    print(
+        "\nRanking = liquidity/volatility gate first (avg volume, ATR-range%), then highest thinking-agent "
+        "conviction score among what's left. Not financial advice."
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Intraday trading signal & backtest bot")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -263,13 +317,21 @@ def build_parser():
     execute.add_argument("--confirm-live", action="store_true", dest="confirm_live",
                           help="Required to actually place an order on a real (non-paper) broker")
 
+    scan = sub.add_parser("scan", help="Rank a watchlist and report the single best BUY candidate")
+    scan.add_argument("--symbols", help="Comma-separated tickers, e.g. RELIANCE.NS,TCS.NS,INFY.NS (default: a built-in NSE large-cap watchlist)")
+    scan.add_argument("--interval", default="5m", help="Bar interval (default 5m)")
+    scan.add_argument("--period", default="5d", help="History window (default 5d)")
+    scan.add_argument("--csv-dir", help="Scan local CSVs (SYMBOL.csv per ticker) instead of downloading")
+    scan.add_argument("--risk-reward", type=float, default=2.0, dest="risk_reward", help="Target risk:reward ratio (default 2.0 = 1:2)")
+    scan.set_defaults(func=cmd_scan)
+
     return parser
 
 
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if not args.csv and not args.symbol:
+    if args.command != "scan" and not args.csv and not args.symbol:
         parser.error("either --symbol or --csv is required")
     args.func(args)
 

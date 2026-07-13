@@ -8,6 +8,7 @@ A self-contained Python tool that:
 - **Backtests** any strategy configuration and reports win rate, P&L, drawdown, Sharpe ratio, and a full trade log.
 - **Executes**: turns a thinking-agent verdict into an order — by default against a built-in paper broker (fake money, real prices), or against a real Indian broker (Zerodha/Upstox) once you've configured API credentials.
 - **Watches continuously**: a background loop (`watch`, or the web dashboard below) that re-runs the thinking agent on a fixed tick for as long as it's running, auto-pausing outside NSE market hours and resuming when the market reopens, and never dies on a bad tick — errors get logged and it ticks on. It's built into two things you can actually run: a live local dashboard, and a GitHub Pages/Actions static dashboard that needs no server of your own.
+- **Screens a watchlist** (`scan`): the answer to "which one do I actually buy" — filters candidates by liquidity and volatility first (the same gate every day-trading screener guide uses), then ranks what's left by the thinking agent's conviction score, and reports the single top BUY with its full reasoning. See [How the bot decides what to trade](#how-the-bot-decides-what-to-trade) below.
 
 ## ⚠️ Disclaimer, read before use
 
@@ -44,6 +45,38 @@ This starts a background thread running the watcher loop and a Flask server show
 ### Push notifications instead of/alongside a dashboard
 
 Both `watch` and the web dashboard's background loop send a Telegram message the moment the signal changes, if `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` are set (`.env` locally, or repo secrets for the Actions route). See `.env.example` for how to get them from @BotFather. This is silent and free if unset — nothing breaks, you just don't get pinged.
+
+## How the bot decides what to trade
+
+Nothing in this repo picks a stock out of thin air, and no part of it should be trusted to. `signal`/`think`/`execute`/`watch` all require *you* to name the symbol — that's deliberate: you decide the universe you're willing to trade, the bot only decides timing within that universe. `scan` is the piece that helps narrow "which one" when you're not sure, and it follows the same funnel every day-trading screener guide converges on ([Tickeron](https://tickeron.com/trading-investing-101/what-are-the-guidelines-to-follow-when-selecting-stocks-for-intraday-trading/), [TradingSim](https://www.tradingsim.com/blog/how-to-find-the-best-stocks-for-day-trading)):
+
+1. **Liquidity gate** — average volume below `--min-avg-volume`-equivalent (defaults to 50k shares over the lookback window) is dropped. Illiquid names have wide spreads and slippage that eat any edge before it shows up.
+2. **Volatility gate** — average `(High-Low)/Close` below 0.15% is dropped as "won't realistically hit a target intraday"; above 6% is dropped as "stops will whipsaw." Everything in between passes through.
+3. **Conviction ranking** — every symbol that survives gets scored by the thinking agent (same five-factor engine described below), and the list is sorted BUY-highest-score-first. SELL and HOLD candidates are shown too (so you can see *why* something was excluded, not just that it was), but only a BUY can be the top pick — this bot is long-only, so "SELL" here means "exit/avoid," not "short this."
+
+Run it:
+
+```bash
+python main.py scan --symbols RELIANCE.NS,TCS.NS,INFY.NS,HDFCBANK.NS,ICICIBANK.NS --interval 5m --period 5d
+python main.py scan                                    # uses a built-in 10-stock NSE large-cap watchlist
+python main.py scan --csv-dir data/watchlist            # offline demo, no network needed
+```
+
+`data/watchlist/` ships five synthetic offline demo series built specifically to test each gate — a clean uptrend, a clean downtrend, a choppy/sideways one, one that's liquid but barely moves, and one that moves but is too thin. Running the scan against them proves each filter actually fires, not just the happy path:
+
+```
+Symbol       Signal    Confidence    Score      Avg Volume  Volatility    Note
+-----------  --------  ------------  -------  ------------  ------------  ------------------------------------------------
+CHOPPY       BUY       High          +68.2         126,096  0.39%
+STRONG_UP    BUY       Medium        +62.0         152,634  0.27%
+STRONG_DOWN  SELL      Medium        -56.4         132,709  0.39%
+ILLIQUID     SKIPPED   --            --              7,885  0.21%         too illiquid (low average volume)
+QUIET        SKIPPED   --            --            149,449  0.04%         too quiet -- unlikely to reach a target intraday
+
+>>> Top pick: BUY CHOPPY <<<  (confidence High, score +68.2/100)
+```
+
+`ILLIQUID` and `QUIET` are correctly excluded before they're ever scored; `STRONG_DOWN` scores but is shown as SELL/avoid, not a buy; the top pick is whichever surviving name has the strongest evidence *at that moment* — note that's `CHOPPY`, not `STRONG_UP`, in this snapshot, because conviction is about the current five-factor read, not the label I gave the synthetic file. That's the honest behavior: a name with a strong multi-day trend can still have a weak reading on any given bar, and a choppy name can have a genuinely strong setup on one. Re-run it — it's a live read, not a fixed ranking.
 
 ## Setup
 
@@ -101,6 +134,28 @@ python main.py backtest --symbol RELIANCE.NS --interval 5m --period 1mo \
 - `--risk-pct` — percent of equity risked per trade (position size sized so a stop-loss hit loses about this much).
 - `--commission` — flat round-trip commission per trade.
 - `--trades` — full trade-by-trade log. `--plot FILE.png` — equity curve chart.
+
+**Sample P&L output** (₹100,000 starting equity, 1% risk/trade, optimized params, 20 sessions of data — synthetic with an intentional upward drift, to make the mechanics visible; run `optimize` then `backtest` on real `--symbol` history for a real read):
+
+```
+Metric                       Value
+-----------------------  ---------
+total_trades                 16
+wins                         12
+losses                        4
+win_rate_pct                 75
+total_pnl                  5984.25
+profit_factor                 5.37
+avg_win                     612.72
+avg_loss                   -342.09
+starting_equity          100000
+ending_equity             105984
+total_return_pct              5.98
+max_drawdown_pct             -0.7
+sharpe_ratio_annualized       8.59
+```
+
+Every row in `--trades` output is auditable: entry time/price, shares (sized by `--risk-pct`), exit time/price, and *why* it exited (`signal`, `stop_loss`, `take_profit`, or `end_of_day`) — nothing here is a black-box number, you can trace every rupee to a specific bar.
 
 ### 5. Execute — turn a verdict into an order
 
@@ -162,7 +217,8 @@ intraday-trading-bot/
 ├── Dockerfile                # containerize the live dashboard for 24/7 self-hosting
 ├── .env.example              # broker/Telegram variable names (copy to .env, never commit .env)
 ├── data/
-│   └── SAMPLE_5m.csv         # synthetic offline sample data
+│   ├── SAMPLE_5m.csv         # synthetic offline sample data
+│   └── watchlist/            # 5 synthetic series (uptrend/downtrend/choppy/illiquid/quiet) for offline `scan` demos
 ├── configs/                  # gitignored: saved tuned params + paper-broker/live-status state (created at runtime)
 ├── webapp/                   # Option A: self-hosted live dashboard (Flask)
 │   ├── app.py                 # serves the dashboard + /api/status, runs the watcher in a background thread
@@ -181,6 +237,7 @@ intraday-trading-bot/
     ├── strategy.py            # base rule-set signal generation
     ├── thinking_agent.py      # multi-factor scoring engine + trade plan + reasoning trace
     ├── optimizer.py           # parameter grid search / leaderboard / save-load tuned params
+    ├── screener.py            # cross-symbol watchlist ranking -- "which one do I buy"
     ├── risk.py                # position sizing by % equity risked
     ├── backtest.py            # bar-by-bar backtest engine + performance metrics
     ├── market_hours.py        # NSE session gate + opening-range check
@@ -200,10 +257,18 @@ intraday-trading-bot/
 - Add a short-selling leg to `bot/strategy.py` / `bot/thinking_agent.py` / `bot/backtest.py` for long+short trading.
 - Add bracket/GTT stop-loss and take-profit order placement in `bot/broker/zerodha.py` / `upstox.py` so `execute` manages exits automatically instead of just suggesting levels.
 - Add walk-forward re-optimization (re-run `optimize` on a rolling window) instead of a one-off parameter sweep.
-- Loop the watcher over a whole watchlist and only alert/trade on the highest-conviction symbol.
+- Wire `scan`'s ranking into `watch`/the dashboard so the background loop follows a watchlist instead of one fixed symbol, switching to whatever currently ranks highest.
 - Wire `execute`'s order-placement logic into `watcher.compute_tick`/`run_forever` if you want fully automatic execution instead of a signal-only watch — deliberately not done by default, so a bad tick can never place a real order on its own.
 - Add an NSE holiday calendar to `bot/market_hours.py` — it currently only checks weekday + time-of-day.
 
-## Risk-management sources consulted
+## Sources consulted
 
-Position sizing, ATR-based stops, and the opening-range filter above follow points echoed across independent trading-education sources, not a single proprietary method — for example: the 1%-of-capital risk-per-trade convention ([Trade That Swing](https://tradethatswing.com/the-1-risk-rule-for-day-trading-and-swing-trading/), [CenterPoint Securities](https://centerpointsecurities.com/risk-management/)), stops placed at technical invalidation points rather than arbitrary distances ([Warrior Trading](https://www.warriortrading.com/day-trading-risk-management/)), and avoiding the first ~15 minutes of the session ([DayTrading.com](https://www.daytrading.com/rules)). These are widely-cited norms, not a guarantee they'll work in any specific market condition.
+Nobody can actually "read the whole internet" — that's not a real capability, mine or any bot's, and I won't claim it. What this was built against is a representative set of reputable, independent trading-education sources, cross-checked against each other rather than taken from one place:
+
+- Position sizing / the 1%-of-capital risk-per-trade convention: [Trade That Swing](https://tradethatswing.com/the-1-risk-rule-for-day-trading-and-swing-trading/), [CenterPoint Securities](https://centerpointsecurities.com/risk-management/)
+- Stops placed at technical invalidation points, not arbitrary distances: [Warrior Trading](https://www.warriortrading.com/day-trading-risk-management/)
+- Avoiding the first ~15 minutes of the session: [DayTrading.com](https://www.daytrading.com/rules)
+- Watchlist selection criteria (liquidity, volatility, relative volume): [Tickeron](https://tickeron.com/trading-investing-101/what-are-the-guidelines-to-follow-when-selecting-stocks-for-intraday-trading/), [TradingSim](https://www.tradingsim.com/blog/how-to-find-the-best-stocks-for-day-trading)
+- Standard intraday playbook (ORB, VWAP breakout, momentum/relative-strength, gap-and-go) that this bot's trend/VWAP/momentum factors are built from variants of: [LiteFinance](https://www.litefinance.org/blog/for-beginners/trading-strategies/opening-range-breakout-strategy/), [Humbled Trader](https://www.humbledtrader.com/blog/vwap-strategy-secrets-boosting-your-trading-skills-to-the-next-level/), [Flattrade Kosh](https://flattrade.in/kosh/common-intraday-trading-strategies-used-in-indian-markets/)
+
+These are widely-cited norms and common strategy shapes, not a proprietary edge, and none of them come with a performance guarantee in any specific market condition.

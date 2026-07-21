@@ -1,0 +1,9 @@
+{
+  "symbol": null,
+  "market_open": false,
+  "checked_at": null,
+  "candles": [],
+  "latest": null,
+  "history": [],
+  "errors": ["No snapshot yet -- waiting for the first triggered run of .github/workflows/intraday-signal.yml"]
+}

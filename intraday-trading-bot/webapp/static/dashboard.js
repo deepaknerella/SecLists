@@ -82,6 +82,25 @@ async function refresh() {
         <td>${h.time}</td><td>${h.action}</td><td>${h.price}</td><td>${h.confidence}</td><td>${h.score}</td>
       </tr>`).join('');
 
+    if (data.watchlist && data.watchlist.length) {
+      const wtbody = document.querySelector('#watchlist tbody');
+      wtbody.innerHTML = data.watchlist.map((r) => {
+        const isTop = r.symbol === data.primary_symbol;
+        const cls = r.skipped_reason ? 'watchlist-skipped' : `watchlist-${r.action}`;
+        const score = r.score === null || r.score === undefined ? '--' : `${r.score >= 0 ? '+' : ''}${r.score}`;
+        return `
+        <tr class="${cls}${isTop ? ' watchlist-top' : ''}">
+          <td>${isTop ? '★ ' : ''}${r.symbol}</td>
+          <td>${r.skipped_reason ? 'SKIPPED' : r.action}</td>
+          <td>${r.confidence || '--'}</td>
+          <td>${score}</td>
+          <td>${Math.round(r.avg_volume).toLocaleString()}</td>
+          <td>${r.volatility_pct}%</td>
+          <td>${r.skipped_reason || ''}</td>
+        </tr>`;
+      }).join('');
+    }
+
     document.getElementById('errors').innerHTML =
       (data.errors || []).slice(-3).map((e) => `<div class="err">${e}</div>`).join('');
   } catch (e) {

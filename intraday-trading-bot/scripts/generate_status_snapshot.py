@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""One-shot version of the watcher tick, for a scheduled GitHub Action.
+"""One-shot watchlist scan + snapshot, for a scheduled/manually-triggered
+GitHub Action.
 
-Reads docs/data/status.json (if it exists, to keep signal history
-continuous across runs), computes one thinking-agent tick, and writes it
-back. Exits 0 even on failure (after recording the error) so a bad tick
-doesn't fail the whole workflow -- the dashboard will just show the error
-and the next scheduled run tries again.
+Scans a watchlist with bot.screener.screen(), picks the top-ranked BUY (or
+the single highest-ranked result if nothing clears the bar) as the
+"primary" symbol, and reuses bot.watcher.compute_tick for that symbol's
+candles/verdict/reasoning/signal-history continuity -- exactly like the
+single-symbol path, just fed by the screener's pick instead of a fixed
+--symbol. The full ranked watchlist is added as its own field so the page
+can show "why this one and not the others."
 
-    python scripts/generate_status_snapshot.py --symbol RELIANCE.NS --interval 5m
+Exits 0 even on failure (after recording the error) so a bad run doesn't
+fail the whole workflow -- the dashboard just shows the error and the next
+triggered run tries again.
+
+    python scripts/generate_status_snapshot.py --symbols RELIANCE.NS,TCS.NS,INFY.NS
+    python scripts/generate_status_snapshot.py   # uses the built-in default watchlist
 """
 
 from __future__ import annotations
@@ -25,6 +33,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from bot.data import fetch_intraday
+from bot.screener import DEFAULT_WATCHLIST, best_buy, screen
 from bot.watcher import compute_tick
 
 OUTPUT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "data", "status.json")
@@ -32,12 +42,15 @@ OUTPUT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbol", required=True)
+    parser.add_argument("--symbols", help="Comma-separated tickers (default: built-in NSE large-cap watchlist)")
     parser.add_argument("--interval", default="5m")
     parser.add_argument("--period", default="5d")
     parser.add_argument("--skip-opening-minutes", type=int, default=15, dest="skip_opening_minutes")
+    parser.add_argument("--risk-reward", type=float, default=2.0, dest="risk_reward")
     parser.add_argument("--notify", action="store_true", help="Send a Telegram alert on a signal change")
     args = parser.parse_args()
+
+    symbols = [s.strip() for s in args.symbols.split(",")] if args.symbols else DEFAULT_WATCHLIST
 
     os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
     existing = {}
@@ -46,10 +59,33 @@ def main():
             existing = json.load(f)
 
     try:
+        def loader(symbol):
+            return fetch_intraday(symbol, interval=args.interval, period=args.period)
+
+        results = screen(symbols, loader, risk_reward=args.risk_reward)
+        watchlist = [
+            {
+                "symbol": r.symbol,
+                "action": r.plan.action if r.plan else None,
+                "confidence": r.plan.confidence if r.plan else None,
+                "score": r.plan.score if r.plan else None,
+                "avg_volume": round(r.avg_volume, 0),
+                "volatility_pct": round(r.volatility_pct, 2),
+                "skipped_reason": r.skipped_reason,
+            }
+            for r in results
+        ]
+
+        top = best_buy(results) or next((r for r in results if r.plan is not None), None)
+        if top is None:
+            raise ValueError("Every symbol in the watchlist was filtered out (illiquid/too quiet/too erratic).")
+
         updated = compute_tick(
-            args.symbol, interval=args.interval, period=args.period, existing=existing,
+            top.symbol, interval=args.interval, period=args.period, existing=existing,
             skip_opening_minutes=args.skip_opening_minutes, notify=args.notify,
         )
+        updated["watchlist"] = watchlist
+        updated["primary_symbol"] = top.symbol
     except Exception as exc:  # noqa: BLE001
         err = f"{datetime.now().isoformat()}: {exc}"
         existing["errors"] = (existing.get("errors", []) + [err])[-20:]

@@ -9,7 +9,7 @@
 </head>
 <body>
 <header>
-  <h1>Intraday Signal Dashboard — <span id="symbol">--</span></h1>
+  <h1>Intraday Signal Dashboard — top pick: <span id="symbol">--</span></h1>
   <span id="market-badge" class="badge closed">checking...</span>
 </header>
 <main>
@@ -26,7 +26,16 @@
 </main>
 <main class="full">
   <div class="panel">
-    <h3>Signal history</h3>
+    <h3>Watchlist ranking — why this one and not the others</h3>
+    <table id="watchlist">
+      <thead><tr><th>Symbol</th><th>Signal</th><th>Confidence</th><th>Score</th><th>Avg Volume</th><th>Volatility</th><th>Note</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</main>
+<main class="full">
+  <div class="panel">
+    <h3>Signal history (top pick)</h3>
     <table id="history">
       <thead><tr><th>Time</th><th>Action</th><th>Price</th><th>Confidence</th><th>Score</th></tr></thead>
       <tbody></tbody>
@@ -35,7 +44,7 @@
   </div>
 </main>
 <footer>
-  Updated periodically by a scheduled GitHub Action during NSE market hours (~every few minutes, not real-time). Technical read, not financial advice. Does not guarantee profit. Verify before risking capital.
+  Updated by a manually/hourly-triggered GitHub Action (not real-time). Technical read, not financial advice. Does not guarantee profit. Verify before risking capital.
 </footer>
 <script>const STATUS_URL = "data/status.json";</script>
 <script src="static/dashboard.js"></script>

@@ -1,8 +1,17 @@
 name: Intraday signal snapshot
 
-# Scheduled triggers only fire for workflows that live on the repository's
-# default branch. Until this file is merged there, `workflow_dispatch`
-# (the "Run workflow" button in the Actions tab) is the only way to fire it.
+# Two ways this fires:
+# - `schedule:` only runs for workflow files living on the repository's
+#   default branch -- inert until/unless this file is merged there.
+# - `workflow_dispatch` works from any branch (the "Run workflow" button in
+#   the Actions tab, or the API/CLI) -- this is the trigger actually driving
+#   the live page while this lives on a feature branch.
+#
+# Pages deployment uses the modern Actions-based method (configure-pages /
+# upload-pages-artifact / deploy-pages) specifically because it works
+# regardless of which branch triggered the run and can publish a nested
+# folder (intraday-trading-bot/docs) -- the classic "deploy from a branch"
+# Pages source only supports "/" or "/docs" at the repo root.
 
 on:
   schedule:
@@ -12,13 +21,10 @@ on:
     - cron: "*/15 3-10 * * 1-5"
   workflow_dispatch:
     inputs:
-      symbol:
-        description: "Ticker symbol (Yahoo Finance format, e.g. RELIANCE.NS)"
+      symbols:
+        description: "Comma-separated tickers to scan (blank = built-in NSE large-cap watchlist)"
         required: false
-        default: "RELIANCE.NS"
-
-permissions:
-  contents: write
+        default: ""
 
 concurrency:
   group: intraday-signal-snapshot
@@ -27,6 +33,8 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -40,14 +48,14 @@ jobs:
         working-directory: intraday-trading-bot
         run: pip install -r requirements.txt
 
-      - name: Generate signal snapshot
+      - name: Generate watchlist signal snapshot
         working-directory: intraday-trading-bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python scripts/generate_status_snapshot.py \
-            --symbol "${{ github.event.inputs.symbol || 'RELIANCE.NS' }}" \
+            ${{ github.event.inputs.symbols && format('--symbols "{0}"', github.event.inputs.symbols) || '' }} \
             --interval 5m --period 5d --notify
 
       - name: Commit and push snapshot
@@ -59,3 +67,29 @@ jobs:
           git diff --cached --quiet && exit 0
           git commit -m "Update intraday signal snapshot [skip ci]"
           git push origin HEAD:${{ github.ref_name }}
+
+  deploy-pages:
+    needs: snapshot
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Re-checkout after the snapshot job's push -- the default checkout
+      # would otherwise pin to the SHA that triggered this run, missing the
+      # status.json commit the previous job just made.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: intraday-trading-bot/docs
+
+      - uses: actions/deploy-pages@v4
+        id: deployment
